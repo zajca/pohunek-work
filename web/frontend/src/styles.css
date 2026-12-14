@@ -144,6 +144,123 @@ p {
   background: #0d0f13;
 }
 
+/* The recovery banner adds its own row between the topbar and the panes. */
+.workspace-shell.workspace-recovery-active {
+  grid-template-rows: 3.25rem auto minmax(0, 1fr);
+}
+
+.workspace-recovery-banner {
+  z-index: 15;
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 0.6rem;
+  max-height: 42vh;
+  padding: 0.6rem 0.7rem;
+  overflow-y: auto;
+  border-bottom: 1px solid #4a3a2c;
+  background: #17130f;
+}
+
+.recovery-card {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.recovery-heading,
+.recovery-loss-line,
+.recovery-report-summary,
+.recovery-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.6rem;
+  margin: 0;
+}
+
+.recovery-heading {
+  color: var(--warning);
+  font-size: 0.88rem;
+}
+
+.recovery-loss-line {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.recovery-causes {
+  color: var(--danger);
+}
+
+.recovery-error {
+  color: var(--danger);
+  font-size: 0.82rem;
+}
+
+.recovery-group {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.recovery-group-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.workspace-recovery-banner button {
+  min-height: 1.95rem;
+  padding: 0.3rem 0.6rem;
+  font-size: 0.78rem;
+}
+
+.recovery-report {
+  display: grid;
+  gap: 0.4rem;
+  justify-items: start;
+}
+
+.recovery-report-summary {
+  font-size: 0.84rem;
+}
+
+.recovery-report ul {
+  display: grid;
+  gap: 0.2rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recovery-report li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.6rem;
+  font-size: 0.82rem;
+}
+
+.recovery-member {
+  font-weight: 600;
+}
+
+.recovery-outcome {
+  color: var(--muted);
+}
+
+.recovery-report li[data-outcome="recovered"] .recovery-outcome {
+  color: var(--success);
+}
+
+.recovery-report li[data-outcome="refused"] .recovery-outcome,
+.recovery-report li[data-outcome="not_recoverable"] .recovery-outcome,
+.recovery-report li[data-outcome="outcome_unknown"] .recovery-outcome {
+  color: var(--danger);
+}
+
+.recovery-relaunch {
+  color: var(--accent);
+}
+
 .workspace-brand,
 .workspace-actions {
   display: flex;
@@ -1287,6 +1404,25 @@ dialog::backdrop {
     grid-template-rows: calc(3.5rem + env(safe-area-inset-top)) minmax(0, 1fr);
     width: 100%;
     max-width: 100vw;
+  }
+
+  .workspace-shell.workspace-recovery-active,
+  .workspace-shell.workspace-sidebar-collapsed.workspace-recovery-active {
+    grid-template-rows: calc(3.5rem + env(safe-area-inset-top)) auto minmax(0, 1fr);
+  }
+
+  .workspace-shell.workspace-recovery-active .session-main-container {
+    grid-row: 3;
+  }
+
+  .workspace-recovery-banner {
+    grid-column: 1;
+    max-height: 38vh;
+    padding:
+      0.55rem
+      max(0.7rem, env(safe-area-inset-right))
+      0.55rem
+      max(0.7rem, env(safe-area-inset-left));
   }
 
   .workspace-topbar {

@@ -1,12 +1,26 @@
 import type {
   Methods,
   ProtocolEvent,
+  SessionId,
+  SessionInfo,
   TerminalDimensions,
 } from "@pohunek/protocol";
 import { ClientError, type CatchAllEvent } from "@pohunek/sdk/browser";
 import { WorkspaceActions, type ActionCaller } from "./actions";
 import { attachSession, type SessionAttachment } from "./attach";
 import { HostConnection } from "./host-connection";
+import {
+  buildRecoveryReport,
+  lossGroupsSupported,
+  MAX_LOSS_GROUP_SESSIONS,
+  recoveryFailure,
+  runRecovery,
+  type HostRecoveryState,
+  type MemberRecovery,
+  type RecoveryCandidate,
+  type RecoveryReport,
+  type RecoverySnapshot,
+} from "./recovery";
 import {
   emptyHostDataState,
   hostDataFromSnapshot,
@@ -30,6 +44,32 @@ import {
 /** Host discovery refreshes periodically so backend routing changes propagate without reload. */
 export const HOST_LIST_REFRESH_INTERVAL_MS = 10_000;
 
+/**
+ * How long a burst of runtime events may wait before it turns into one
+ * `session.loss_groups` request: a host-wide loss arrives as one event per
+ * session.
+ */
+export const RECOVERY_REFRESH_DEBOUNCE_MS = 250;
+
+/** Runtime events that can change which sessions a host reports as lost. */
+const RECOVERY_EVENTS = new Set<string>([
+  "session_created",
+  "session_runtime_lost",
+  "session_runtime_reconnected",
+  "session_native_recovered",
+  "session_removed",
+  "session_stopped",
+]);
+
+const EMPTY_RECOVERY_STATE: HostRecoveryState = {
+  support: "unknown",
+  groups: [],
+  ungrouped: [],
+  refreshing: false,
+  error: undefined,
+  report: undefined,
+};
+
 const HOSTS_API_PATH = "/api/hosts";
 const UNREACHABLE_HOST_REASON = "host discovery marked the daemon unreachable";
 const CANDIDATE_HOST_REASON = "host discovery did not find a reachable daemon";
@@ -52,12 +92,23 @@ export interface Workspace {
   readonly hosts: SnapshotStore<HostsSnapshot>;
   readonly sessions: SnapshotStore<SessionsSnapshot>;
   readonly notifications: SnapshotStore<NotificationsSnapshot>;
+  readonly recovery: SnapshotStore<RecoverySnapshot>;
   readonly actions: WorkspaceActions;
   attach(
     host: string,
     sessionId: string,
     initialDimensions?: TerminalDimensions,
   ): Promise<SessionAttachment>;
+  /** Re-reads the host's loss groups; also driven by runtime events. */
+  refreshRecovery(host: string): Promise<void>;
+  /** Preflights one loss group and resumes every member that would resume. */
+  recoverLossGroup(host: string, group: string): Promise<RecoveryReport>;
+  /** Preflights these lost sessions and resumes every member that would resume. */
+  recoverSessions(host: string, sessionIds: readonly SessionId[]): Promise<RecoveryReport>;
+  /** Preflights one loss group without changing anything, for a member picker. */
+  previewLossGroup(host: string, group: string): Promise<readonly RecoveryCandidate[]>;
+  /** Drops the outcome of the last recovery from the host's banner. */
+  dismissRecoveryReport(host: string): void;
   close(): Promise<void>;
 }
 
@@ -68,6 +119,7 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
     records: {},
     unreadCount: 0,
   });
+  public readonly recovery = new MutableSnapshotStore<RecoverySnapshot>({});
   public readonly actions: WorkspaceActions;
 
   private readonly baseUrl: string;
@@ -76,6 +128,15 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
   private readonly descriptors = new Map<string, HostDescriptor>();
   private readonly connectionStates = new Map<string, HostConnectionState>();
   private readonly hostData = new Map<string, HostDataState>();
+  private readonly recoveryStates = new Map<string, HostRecoveryState>();
+  private readonly recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * The refresh generation each host last started. A response only reaches the
+   * stores while its generation is still the host's newest, so a slow refresh
+   * cannot overwrite a faster one that started later.
+   */
+  private readonly recoveryGenerations = new Map<string, number>();
+  private recoveryGenerationSequence = 0;
   private readonly refreshTimer: ReturnType<typeof setInterval>;
   private refreshTask: Promise<void> | undefined;
   private closed = false;
@@ -140,10 +201,117 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
     }
     this.closed = true;
     clearInterval(this.refreshTimer);
+    for (const timer of this.recoveryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.recoveryTimers.clear();
     await this.refreshTask;
     const connections = Array.from(this.connections.values());
     this.connections.clear();
     await Promise.all(connections.map((connection) => connection.close()));
+  }
+
+  public async refreshRecovery(host: string): Promise<void> {
+    if (this.closed || !this.connections.has(host)) {
+      return;
+    }
+    const generation = this.startRecoveryGeneration(host);
+    this.patchRecovery(host, { refreshing: true, error: undefined });
+    try {
+      let support = this.recoveryState(host).support;
+      if (support === "unknown") {
+        support = lossGroupsSupported(await this.actions.hostInspect(host))
+          ? "supported"
+          : "unsupported";
+        if (!this.isCurrentRecoveryGeneration(host, generation)) {
+          return;
+        }
+        this.patchRecovery(host, { support });
+      }
+      if (support === "unsupported") {
+        this.patchRecovery(host, { refreshing: false, groups: [], ungrouped: [] });
+        return;
+      }
+      const result = await this.actions.sessionLossGroups(host, {});
+      if (!this.isCurrentRecoveryGeneration(host, generation)) {
+        return;
+      }
+      this.patchRecovery(host, {
+        refreshing: false,
+        groups: result.groups,
+        ungrouped: result.ungrouped,
+      });
+    } catch (error: unknown) {
+      if (!this.isCurrentRecoveryGeneration(host, generation)) {
+        return;
+      }
+      this.patchRecovery(host, { refreshing: false, error: recoveryFailure(error) });
+    }
+  }
+
+  public async recoverLossGroup(host: string, group: string): Promise<RecoveryReport> {
+    const result = await this.actions.sessionLossGroups(host, { group, preflight: true });
+    return this.recoverCandidates(host, group, result.members ?? []);
+  }
+
+  public async recoverSessions(
+    host: string,
+    sessionIds: readonly SessionId[],
+  ): Promise<RecoveryReport> {
+    if (sessionIds.length === 0) {
+      return { group: undefined, members: [] };
+    }
+    const candidates: RecoveryCandidate[] = [];
+    for (let start = 0; start < sessionIds.length; start += MAX_LOSS_GROUP_SESSIONS) {
+      const batch = sessionIds.slice(start, start + MAX_LOSS_GROUP_SESSIONS);
+      const result = await this.actions.sessionLossGroups(host, {
+        session_ids: batch,
+        preflight: true,
+      });
+      candidates.push(...(result.members ?? []));
+    }
+    return this.recoverCandidates(host, undefined, candidates);
+  }
+
+  public async previewLossGroup(host: string, group: string): Promise<readonly RecoveryCandidate[]> {
+    const result = await this.actions.sessionLossGroups(host, { group, preflight: true });
+    return result.members ?? [];
+  }
+
+  public dismissRecoveryReport(host: string): void {
+    if (this.recoveryStates.has(host)) {
+      this.patchRecovery(host, { report: undefined });
+    }
+  }
+
+  private async recoverCandidates(
+    host: string,
+    group: string | undefined,
+    candidates: readonly RecoveryCandidate[],
+  ): Promise<RecoveryReport> {
+    const resumable = candidates
+      .filter((candidate) => candidate.outcome === "would_recover")
+      .map((candidate) => candidate.session_id);
+    const members: MemberRecovery[] = [];
+    const publish = (): void => {
+      this.patchRecovery(host, { report: buildRecoveryReport(group, candidates, [...members]) });
+    };
+    publish();
+    try {
+      await runRecovery(resumable, (sessionId): Promise<SessionInfo> => this.resumeSession(host, sessionId), {
+        onEach: (member): void => {
+          members.push(member);
+          publish();
+        },
+      });
+    } finally {
+      await this.refreshRecovery(host);
+    }
+    return buildRecoveryReport(group, candidates, members);
+  }
+
+  private resumeSession(host: string, sessionId: SessionId): Promise<SessionInfo> {
+    return this.actions.sessionResume(host, sessionId).then((result) => result.session);
   }
 
   private refreshHosts(): Promise<void> {
@@ -186,6 +354,7 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
         this.descriptors.delete(host);
         this.connectionStates.delete(host);
         this.hostData.delete(host);
+        this.forgetRecovery(host);
       }
     }
 
@@ -241,9 +410,16 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
     const previous = this.hostData.get(host);
     this.hostData.set(host, hostDataFromSnapshot(sessions, notifications, previous));
     this.publishDataStores();
+    if (this.recoveryState(host).support === "unsupported") {
+      this.patchRecovery(host, { support: "unknown" });
+    }
+    this.scheduleRecoveryRefresh(host);
   }
 
   private applyHostEvent(host: string, event: ProtocolEvent | CatchAllEvent): void {
+    if (RECOVERY_EVENTS.has(event.event)) {
+      this.scheduleRecoveryRefresh(host);
+    }
     const state = this.hostData.get(host);
     if (state === undefined) {
       return;
@@ -254,6 +430,48 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
     }
     this.hostData.set(host, next);
     this.publishDataStores();
+  }
+
+  private patchRecovery(host: string, patch: Partial<HostRecoveryState>): void {
+    this.recoveryStates.set(host, { ...this.recoveryState(host), ...patch });
+    this.recovery.replace(Object.fromEntries(this.recoveryStates));
+  }
+
+  private recoveryState(host: string): HostRecoveryState {
+    return this.recoveryStates.get(host) ?? EMPTY_RECOVERY_STATE;
+  }
+
+  private startRecoveryGeneration(host: string): number {
+    this.recoveryGenerationSequence += 1;
+    this.recoveryGenerations.set(host, this.recoveryGenerationSequence);
+    return this.recoveryGenerationSequence;
+  }
+
+  private isCurrentRecoveryGeneration(host: string, generation: number): boolean {
+    return this.recoveryGenerations.get(host) === generation;
+  }
+
+  private scheduleRecoveryRefresh(host: string): void {
+    if (this.closed || this.recoveryTimers.has(host) || !this.connections.has(host)) {
+      return;
+    }
+    const timer = setTimeout((): void => {
+      this.recoveryTimers.delete(host);
+      void this.refreshRecovery(host);
+    }, RECOVERY_REFRESH_DEBOUNCE_MS);
+    this.recoveryTimers.set(host, timer);
+  }
+
+  private forgetRecovery(host: string): void {
+    const timer = this.recoveryTimers.get(host);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.recoveryTimers.delete(host);
+    }
+    this.recoveryGenerations.delete(host);
+    if (this.recoveryStates.delete(host)) {
+      this.recovery.replace(Object.fromEntries(this.recoveryStates));
+    }
   }
 
   private publishHostsStore(): void {
