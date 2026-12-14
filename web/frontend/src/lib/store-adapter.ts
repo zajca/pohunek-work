@@ -1,6 +1,7 @@
 import type {
   HostsSnapshot,
   NotificationsSnapshot,
+  RecoverySnapshot,
   SessionsSnapshot,
   SnapshotStore,
   Workspace,
@@ -21,13 +22,15 @@ export interface WorkspaceStores {
   readonly hosts: Readable<HostsSnapshot>;
   readonly sessions: Readable<SessionsSnapshot>;
   readonly notifications: Readable<NotificationsSnapshot>;
+  readonly recovery: Readable<RecoverySnapshot>;
 }
 
-/** Creates the three Svelte-facing stores exposed by one workspace. */
+/** Creates the Svelte-facing stores exposed by one workspace. */
 export function workspaceStores(workspace: Workspace): WorkspaceStores {
   return {
     hosts: snapshotReadable(workspace.hosts),
     sessions: snapshotReadable(workspace.sessions),
     notifications: snapshotReadable(workspace.notifications),
+    recovery: snapshotReadable(workspace.recovery),
   };
 }

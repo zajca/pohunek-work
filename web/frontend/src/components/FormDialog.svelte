@@ -5,6 +5,7 @@
     open: boolean;
     title: string;
     submitLabel?: string;
+    busyLabel?: string;
     submitting?: boolean;
     onclose: () => void;
     onsubmit: () => void;
@@ -15,6 +16,7 @@
     open,
     title,
     submitLabel = "Save",
+    busyLabel = "Saving…",
     submitting = false,
     onclose,
     onsubmit,
@@ -52,7 +54,7 @@
     <div class="actions-row">
       <button type="button" onclick={onclose} disabled={submitting}>Cancel</button>
       <button class="button-primary" type="submit" disabled={submitting}>
-        {submitting ? "Saving…" : submitLabel}
+        {submitting ? busyLabel : submitLabel}
       </button>
     </div>
   </form>

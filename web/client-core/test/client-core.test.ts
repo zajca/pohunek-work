@@ -447,6 +447,30 @@ describe("@pohunek/client-core", () => {
       await new Promise<void>((resolve) => listener.close((): void => resolve()));
     }
   });
+
+  test("keeps host-wide recovery off a daemon that predates session.loss_groups", async () => {
+    const daemon = await startTcpFixture({ initialSessions: [session("s-lost", "runtime-1")] });
+    const relay = await relayFor(new Map([["gate", tcpTarget(daemon)]]));
+    const workspace = workspaceFor(relay, [host("gate")]);
+
+    try {
+      await waitFor(() => connectionKind(workspace, "gate") === "connected");
+      await waitFor(() => workspace.recovery.snapshot()["gate"]?.support === "unsupported");
+
+      // The gate holds before the call: such a daemon answers the method with
+      // `method_not_found`, so no failure and no group is ever recorded.
+      const state = workspace.recovery.snapshot()["gate"];
+      expect(state?.groups).toEqual([]);
+      expect(state?.ungrouped).toEqual([]);
+      expect(state?.refreshing).toBe(false);
+      expect(state?.error).toBeUndefined();
+      expect(state?.report).toBeUndefined();
+    } finally {
+      await workspace.close();
+      await relay.close();
+      await daemon.close();
+    }
+  });
 });
 
 interface StartTcpFixtureOptions {

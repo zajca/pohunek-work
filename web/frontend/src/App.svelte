@@ -29,6 +29,7 @@
   const hosts = stores.hosts;
   const sessions = stores.sessions;
   const notifications = stores.notifications;
+  const recovery = stores.recovery;
   const initialUiState = loadUiState();
 
   let selectedHost: string | undefined = $state(initialUiState.selectedSession?.host);
@@ -276,6 +277,7 @@
       {workspace}
       {hosts}
       {sessions}
+      {recovery}
       unreadCount={$notifications.unreadCount}
       {selectedHost}
       {selectedSessionId}

@@ -2,11 +2,14 @@
   import {
     hostResourceKey,
     type HostsSnapshot,
+    type RecoverySnapshot,
     type SessionsSnapshot,
     type Workspace,
   } from "@pohunek/client-core";
   import { flushSync, onMount, tick } from "svelte";
   import type { Readable } from "svelte/store";
+  import { bannerEntries } from "../lib/recovery";
+  import HostRecoveryBanner from "./HostRecoveryBanner.svelte";
   import SessionMain from "./SessionMain.svelte";
   import SessionRail from "./SessionRail.svelte";
 
@@ -14,6 +17,7 @@
     workspace: Workspace;
     hosts: Readable<HostsSnapshot>;
     sessions: Readable<SessionsSnapshot>;
+    recovery: Readable<RecoverySnapshot>;
     unreadCount: number;
     selectedHost?: string | undefined;
     selectedSessionId?: string | undefined;
@@ -33,6 +37,7 @@
     workspace,
     hosts,
     sessions,
+    recovery,
     unreadCount,
     selectedHost,
     selectedSessionId,
@@ -56,6 +61,7 @@
   const blockedCount = $derived(
     Object.values($sessions).filter((entry) => entry.session.activity === "blocked").length,
   );
+  const recoveryVisible = $derived(bannerEntries($recovery).length > 0);
 
   const MOBILE_SHELL_QUERY = "(max-width: 768px), (pointer: coarse) and (max-height: 500px)";
   const FOCUSABLE_SELECTOR = [
@@ -190,7 +196,11 @@
   }
 </script>
 
-<div class:workspace-sidebar-collapsed={sidebarCollapsed} class="workspace-shell">
+<div
+  class:workspace-sidebar-collapsed={sidebarCollapsed}
+  class:workspace-recovery-active={recoveryVisible}
+  class="workspace-shell"
+>
   <header class="workspace-topbar" inert={mobile && mobileRailOpen}>
     <div class="workspace-brand">
       <button
@@ -230,6 +240,10 @@
       <button class="button-primary" type="button" onclick={onnewsession}>New session</button>
     </div>
   </header>
+
+  {#if recoveryVisible}
+    <HostRecoveryBanner {workspace} {recovery} />
+  {/if}
 
   {#if mobile}
     {#if mobileRailOpen}

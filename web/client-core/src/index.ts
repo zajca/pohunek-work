@@ -35,9 +35,36 @@ export type {
   StoreListener,
 } from "./stores";
 export {
+  buildRecoveryReport,
+  isSessionRuntimeNotRecoverable,
+  lossGroupsSupported,
+  recoveryFailure,
+  runRecovery,
+  SESSION_RUNTIME_NOT_RECOVERABLE_CODE,
+} from "./recovery";
+export type {
+  HostRecoveryState,
+  LossGroup,
+  MemberOutcome,
+  MemberRecovery,
+  RecoverSessionsOptions,
+  RecoveryCandidate,
+  RecoveryFailure,
+  RecoveryOutcome,
+  RecoveryRelaunch,
+  RecoveryReport,
+  RecoveryReportMember,
+  RecoverySnapshot,
+  RecoveryStepOutcome,
+  ResumeCall,
+  SessionLossGroupsParams,
+  SessionLossGroupsResult,
+} from "./recovery";
+export {
   createWorkspace,
   HOST_LIST_REFRESH_INTERVAL_MS,
   PohunekWorkspace,
+  RECOVERY_REFRESH_DEBOUNCE_MS,
 } from "./workspace";
 export { default } from "./workspace";
 export type { HostsSource, Workspace, WorkspaceOptions } from "./workspace";

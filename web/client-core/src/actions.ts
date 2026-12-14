@@ -1,4 +1,5 @@
 import type { Methods } from "@pohunek/protocol";
+import type { SessionLossGroupsParams, SessionLossGroupsResult } from "./recovery";
 
 type ActionMethod =
   | "host.inspect"
@@ -9,6 +10,7 @@ type ActionMethod =
   | "project.show"
   | "session.detach"
   | "session.inspect"
+  | "session.loss_groups"
   | "session.new"
   | "session.remove"
   | "session.screen"
@@ -40,6 +42,13 @@ export class WorkspaceActions {
 
   public constructor(caller: ActionCaller) {
     this.caller = caller;
+  }
+
+  public sessionLossGroups(
+    host: string,
+    params: SessionLossGroupsParams,
+  ): Promise<SessionLossGroupsResult> {
+    return this.caller.call(host, "session.loss_groups", params);
   }
 
   public sessionNew(
