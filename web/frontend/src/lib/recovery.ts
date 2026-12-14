@@ -72,13 +72,15 @@ export function outcomeLabel(member: RecoveryReportMember): string {
     case "recovered":
       return "Resumed";
     case "skipped":
-      return "Already recovered elsewhere";
+      // The daemon returns this code for a runtime that is live again as well as
+      // for one that ended, so the label must not claim recovery elsewhere.
+      return "Skipped · the runtime cannot be resumed";
     case "refused":
       return member.failure === undefined
         ? "Resume refused"
         : `Resume refused · ${failureLabel(member.failure)}`;
     case "outcome_unknown":
-      return "No answer in time; it may still resume";
+      return "No answer from the daemon; it may still resume";
     case "not_recoverable":
       return member.reason === undefined
         ? "Cannot resume"

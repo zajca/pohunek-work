@@ -1,21 +1,25 @@
 import { connectTcp } from "@pohunek/sdk";
 import { PROTOCOL_VERSION } from "@pohunek/protocol";
+import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
 import {
   FIXTURE_LEGACY_BASELESS_SESSION_ID,
   FIXTURE_LOCAL_HOST,
   FIXTURE_LOCAL_RECOVERY_ID,
+  FIXTURE_LOCAL_SESSION_ID,
   FIXTURE_LOCAL_STOPPED_SESSION_ID,
 } from "../../scripts/fixture-stack";
 
 // The pinned daemon predates `session.loss_groups`, so the control channel is
-// answered here: `host.inspect` advertises the capability, the group reports
-// the two lost sessions, and `session.resume` still reaches the real daemon.
+// answered here: `host.inspect` advertises the capability, the group reports the
+// lost sessions, and `session.resume` still reaches the real daemon.
 const LOSS_GROUP_ID = "lg-01J9FIXTURELOSSGROUP";
 const LOSS_DETECTED_AT = "2026-07-22T12:00:00Z";
 const STOPPED_CWD = "/tmp/pohunek-testkit/local-stopped";
 const LEGACY_CWD = "/tmp/pohunek-testkit/legacy";
 const LEGACY_REASON = "agent_base_unknown";
+/** Most sessions one `session.loss_groups` call may name in `session_ids`. */
+const MAX_LOSS_GROUP_SESSIONS = 256;
 
 interface WireRequest {
   readonly id: string;
@@ -23,14 +27,41 @@ interface WireRequest {
   readonly params?: unknown;
 }
 
-test("recovers a lost group in place from the host recovery banner", async ({ page, stack }) => {
-  const resumed: unknown[] = [];
-  let stoppedRecovered = false;
+/** What the fake control channel does with one `session.resume`. */
+type ResumeAction =
+  | { readonly kind: "forward" }
+  | { readonly kind: "dropConnection" }
+  | { readonly kind: "error"; readonly code: string };
 
-  await page.routeWebSocket("**/*", (socket): void => {
+interface ControlOptions {
+  /** Answers one `session.loss_groups` for the local host. */
+  readonly lossGroups: (params: unknown) => LossGroupWire | Promise<LossGroupWire>;
+  /** Decides one `session.resume`; by default the request reaches the real daemon. */
+  readonly resume?: (params: unknown) => ResumeAction;
+}
+
+interface ControlHarness {
+  /** Parameters of every `session.loss_groups` the page sent for the local host. */
+  readonly lossGroupCalls: unknown[];
+  /** Parameters of every `session.resume` the page sent. */
+  readonly resumeCalls: unknown[];
+}
+
+/**
+ * Serves the host-wide recovery surface of the local host from the test while
+ * every other request and event passes through to the real fixture daemon. The
+ * returned promise resolves once the route is registered, before the page loads.
+ */
+function interceptControl(page: Page, options: ControlOptions): Promise<ControlHarness> {
+  const lossGroupCalls: unknown[] = [];
+  const resumeCalls: unknown[] = [];
+  const harness: ControlHarness = { lossGroupCalls, resumeCalls };
+
+  return page.routeWebSocket("**/*", (socket): void => {
     const server = socket.connectToServer();
     // Each control socket serves one host; the local one is the only host whose
-    // capability and loss groups are answered here.
+    // capability and loss groups are answered here. The local seed session is the
+    // marker: it outlives every stop and resume these tests perform.
     let local = false;
 
     socket.onMessage((message): void => {
@@ -40,12 +71,24 @@ test("recovers a lost group in place from the host recovery banner", async ({ pa
       }
       const request = JSON.parse(message) as WireRequest;
       if (request.method === "session.resume") {
-        // The daemon now holds the resumed session, so the group loses one member.
-        resumed.push(request.params);
-        stoppedRecovered = true;
+        resumeCalls.push(request.params);
+        const action = options.resume?.(request.params) ?? { kind: "forward" };
+        if (action.kind === "forward") {
+          server.send(message);
+          return;
+        }
+        if (action.kind === "dropConnection") {
+          void socket.close();
+          return;
+        }
+        socket.send(JSON.stringify(errorResponse(request, action.code)));
+        return;
       }
       if (request.method === "session.loss_groups" && local) {
-        socket.send(JSON.stringify(okResponse(request, lossGroups(request.params, stoppedRecovered))));
+        lossGroupCalls.push(request.params);
+        void Promise.resolve(options.lossGroups(request.params)).then((result): void => {
+          socket.send(JSON.stringify(okResponse(request, result)));
+        });
         return;
       }
       server.send(message);
@@ -58,7 +101,7 @@ test("recovers a lost group in place from the host recovery banner", async ({ pa
         if (!local && Array.isArray(response.ok)) {
           local = response.ok.some((entry: unknown): boolean =>
             typeof entry === "object" && entry !== null && "id" in entry
-              && entry.id === FIXTURE_LOCAL_STOPPED_SESSION_ID);
+              && entry.id === FIXTURE_LOCAL_SESSION_ID);
         } else if (local && typeof response.ok === "object" && response.ok !== null && !Array.isArray(response.ok)) {
           Object.assign(response.ok, { session_loss_groups_supported: true });
         }
@@ -67,6 +110,18 @@ test("recovers a lost group in place from the host recovery banner", async ({ pa
       }
       socket.send(message);
     });
+  }).then(() => harness);
+}
+
+test("recovers a lost group in place from the host recovery banner", async ({ page, stack }) => {
+  let stoppedRecovered = false;
+  const harness = await interceptControl(page, {
+    lossGroups: (params) => lossGroups(params, stoppedRecovered),
+    resume: () => {
+      // The daemon now holds the resumed session, so the group loses one member.
+      stoppedRecovered = true;
+      return { kind: "forward" };
+    },
   });
 
   const address = stack.local.tcpAddress;
@@ -97,7 +152,7 @@ test("recovers a lost group in place from the host recovery banner", async ({ pa
     await expect(legacy).toContainText(`Relaunch legacy-profile in ${LEGACY_CWD}`);
     await picker.getByRole("button", { name: "Cancel" }).click();
     await expect(picker).toHaveCount(0);
-    expect(resumed).toEqual([]);
+    expect(harness.resumeCalls).toEqual([]);
 
     await page.getByTestId("recovery-recover-all").click();
 
@@ -114,7 +169,7 @@ test("recovers a lost group in place from the host recovery banner", async ({ pa
       .toHaveText(`Relaunch legacy-profile in ${LEGACY_CWD}`);
 
     // Only the preflight's resumable member was sent, in the bare-id shape.
-    expect(resumed).toEqual([FIXTURE_LOCAL_STOPPED_SESSION_ID]);
+    expect(harness.resumeCalls).toEqual([FIXTURE_LOCAL_STOPPED_SESSION_ID]);
     const recovered = await client.call("session.inspect", FIXTURE_LOCAL_STOPPED_SESSION_ID);
     expect(recovered.state).toBe("running");
     expect(recovered.native_session_id).toBe(FIXTURE_LOCAL_RECOVERY_ID);
@@ -145,6 +200,74 @@ test("shows no host recovery banner for a daemon without loss groups", async ({ 
   await expect(page.getByTestId("recovery-banner")).toHaveCount(0);
 });
 
+test("reports a resume the daemon answered as unresumable without blaming the session", async ({ page, stack }) => {
+  const harness = await interceptControl(page, {
+    lossGroups: (params) => lossGroups(params, false),
+    // The runtime may already be live again, so the daemon refuses without saying why.
+    resume: () => ({ kind: "error", code: "session_runtime_not_recoverable" }),
+  });
+
+  await page.goto(stack.backend.url);
+  await expect(page.getByTestId("recovery-banner")).toBeVisible();
+  await page.getByTestId("recovery-recover-all").click();
+
+  const row = page.getByTestId("recovery-report")
+    .locator(`[data-session-id="${FIXTURE_LOCAL_STOPPED_SESSION_ID}"]`);
+  await expect(row).toHaveAttribute("data-outcome", "skipped");
+  await expect(row).toContainText("Skipped · the runtime cannot be resumed");
+  await expect(row).not.toContainText("recovered elsewhere");
+  expect(harness.resumeCalls).toEqual([FIXTURE_LOCAL_STOPPED_SESSION_ID]);
+});
+
+test("reports a resume that lost its answer as an unknown outcome", async ({ page, stack }) => {
+  const harness = await interceptControl(page, {
+    lossGroups: (params) => lossGroups(params, false),
+    // The relay drops before the daemon's answer, so the resume may still complete.
+    resume: () => ({ kind: "dropConnection" }),
+  });
+
+  await page.goto(stack.backend.url);
+  await expect(page.getByTestId("recovery-banner")).toBeVisible();
+  await page.getByTestId("recovery-recover-all").click();
+
+  const row = page.getByTestId("recovery-report")
+    .locator(`[data-session-id="${FIXTURE_LOCAL_STOPPED_SESSION_ID}"]`);
+  await expect(row).toHaveAttribute("data-outcome", "outcome_unknown");
+  await expect(row).toContainText("No answer from the daemon; it may still resume");
+  await expect(row).not.toContainText("Resume refused");
+  // The page reconnects and the banner keeps reporting the loss.
+  await expect(page.getByTestId("recovery-lost-count")).toHaveText("2 sessions lost");
+  expect(harness.resumeCalls).toEqual([FIXTURE_LOCAL_STOPPED_SESSION_ID]);
+});
+
+test("splits a recovery of more ungrouped sessions than one call accepts", async ({ page, stack }) => {
+  const lost: readonly string[] = Array.from(
+    { length: MAX_LOSS_GROUP_SESSIONS + 1 },
+    (_, index): string => `s-ungrouped-${String(index).padStart(3, "0")}`,
+  );
+  const harness = await interceptControl(page, {
+    lossGroups: (params) => {
+      if (isPreflight(params)) {
+        return { groups: [], ungrouped: [], members: unrecoverable(preflightIds(params)) };
+      }
+      return { groups: [], ungrouped: lost };
+    },
+  });
+
+  await page.goto(stack.backend.url);
+  await expect(page.getByTestId("recovery-lost-count")).toHaveText(`${MAX_LOSS_GROUP_SESSIONS + 1} sessions lost`);
+  await page.getByTestId("recovery-recover-ungrouped").click();
+
+  const report = page.getByTestId("recovery-report");
+  await expect(report).toContainText(`Resumed 0 of ${MAX_LOSS_GROUP_SESSIONS + 1} sessions, ${MAX_LOSS_GROUP_SESSIONS + 1} left`);
+  await expect(report.getByTestId("recovery-outcome")).toHaveCount(MAX_LOSS_GROUP_SESSIONS + 1);
+  expect(harness.lossGroupCalls.filter(isPreflight).map(preflightIds)).toEqual([
+    lost.slice(0, MAX_LOSS_GROUP_SESSIONS),
+    lost.slice(MAX_LOSS_GROUP_SESSIONS),
+  ]);
+  expect(harness.resumeCalls).toEqual([]);
+});
+
 interface LossGroupWire {
   readonly groups: readonly unknown[];
   readonly ungrouped: readonly string[];
@@ -152,11 +275,7 @@ interface LossGroupWire {
 }
 
 function lossGroups(params: unknown, stoppedRecovered: boolean): LossGroupWire {
-  const preflight = typeof params === "object"
-    && params !== null
-    && "preflight" in params
-    && params.preflight === true;
-  if (preflight) {
+  if (isPreflight(params)) {
     return { groups: [], ungrouped: [], members: candidates(stoppedRecovered) };
   }
   return {
@@ -174,8 +293,8 @@ function lossGroups(params: unknown, stoppedRecovered: boolean): LossGroupWire {
   };
 }
 
-function candidates(stoppedRecovered: boolean): readonly unknown[] {
-  return [
+function candidates(stoppedRecovered: boolean, ids?: readonly string[]): readonly unknown[] {
+  const all = [
     {
       session_id: FIXTURE_LOCAL_STOPPED_SESSION_ID,
       name: "Stopped local session",
@@ -201,8 +320,42 @@ function candidates(stoppedRecovered: boolean): readonly unknown[] {
       relaunch: { agent: "legacy-profile", cwd: LEGACY_CWD },
     },
   ];
+  return ids === undefined ? all : all.filter((candidate) => ids.includes(candidate.session_id));
+}
+
+function unrecoverable(ids: readonly string[]): readonly unknown[] {
+  return ids.map((sessionId): unknown => ({
+    session_id: sessionId,
+    agent: "codex",
+    cwd: STOPPED_CWD,
+    loss_detected_at: LOSS_DETECTED_AT,
+    loss_message: "the session worker exited",
+    outcome: "not_recoverable",
+    reason: "no_native_session",
+    relaunch: { agent: "codex", cwd: STOPPED_CWD },
+  }));
+}
+
+function isPreflight(params: unknown): boolean {
+  return typeof params === "object" && params !== null
+    && "preflight" in params && params.preflight === true;
+}
+
+function preflightIds(params: unknown): readonly string[] {
+  if (typeof params !== "object" || params === null || !("session_ids" in params)) {
+    throw new Error("a preflight request names its session_ids");
+  }
+  const ids = params.session_ids;
+  if (!Array.isArray(ids)) {
+    throw new Error("a preflight request names its session_ids");
+  }
+  return ids as readonly string[];
 }
 
 function okResponse(request: WireRequest, result: unknown): unknown {
   return { v: PROTOCOL_VERSION, id: request.id, ok: result };
+}
+
+function errorResponse(request: WireRequest, code: string): unknown {
+  return { v: PROTOCOL_VERSION, id: request.id, err: { class: "daemon", code, msg: code } };
 }

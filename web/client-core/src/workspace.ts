@@ -12,6 +12,7 @@ import { HostConnection } from "./host-connection";
 import {
   buildRecoveryReport,
   lossGroupsSupported,
+  MAX_LOSS_GROUP_SESSIONS,
   recoveryFailure,
   runRecovery,
   type HostRecoveryState,
@@ -129,6 +130,13 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
   private readonly hostData = new Map<string, HostDataState>();
   private readonly recoveryStates = new Map<string, HostRecoveryState>();
   private readonly recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * The refresh generation each host last started. A response only reaches the
+   * stores while its generation is still the host's newest, so a slow refresh
+   * cannot overwrite a faster one that started later.
+   */
+  private readonly recoveryGenerations = new Map<string, number>();
+  private recoveryGenerationSequence = 0;
   private readonly refreshTimer: ReturnType<typeof setInterval>;
   private refreshTask: Promise<void> | undefined;
   private closed = false;
@@ -207,6 +215,7 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
     if (this.closed || !this.connections.has(host)) {
       return;
     }
+    const generation = this.startRecoveryGeneration(host);
     this.patchRecovery(host, { refreshing: true, error: undefined });
     try {
       let support = this.recoveryState(host).support;
@@ -214,6 +223,9 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
         support = lossGroupsSupported(await this.actions.hostInspect(host))
           ? "supported"
           : "unsupported";
+        if (!this.isCurrentRecoveryGeneration(host, generation)) {
+          return;
+        }
         this.patchRecovery(host, { support });
       }
       if (support === "unsupported") {
@@ -221,12 +233,18 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
         return;
       }
       const result = await this.actions.sessionLossGroups(host, {});
+      if (!this.isCurrentRecoveryGeneration(host, generation)) {
+        return;
+      }
       this.patchRecovery(host, {
         refreshing: false,
         groups: result.groups,
         ungrouped: result.ungrouped,
       });
     } catch (error: unknown) {
+      if (!this.isCurrentRecoveryGeneration(host, generation)) {
+        return;
+      }
       this.patchRecovery(host, { refreshing: false, error: recoveryFailure(error) });
     }
   }
@@ -243,11 +261,16 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
     if (sessionIds.length === 0) {
       return { group: undefined, members: [] };
     }
-    const result = await this.actions.sessionLossGroups(host, {
-      session_ids: [...sessionIds],
-      preflight: true,
-    });
-    return this.recoverCandidates(host, undefined, result.members ?? []);
+    const candidates: RecoveryCandidate[] = [];
+    for (let start = 0; start < sessionIds.length; start += MAX_LOSS_GROUP_SESSIONS) {
+      const batch = sessionIds.slice(start, start + MAX_LOSS_GROUP_SESSIONS);
+      const result = await this.actions.sessionLossGroups(host, {
+        session_ids: batch,
+        preflight: true,
+      });
+      candidates.push(...(result.members ?? []));
+    }
+    return this.recoverCandidates(host, undefined, candidates);
   }
 
   public async previewLossGroup(host: string, group: string): Promise<readonly RecoveryCandidate[]> {
@@ -418,6 +441,16 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
     return this.recoveryStates.get(host) ?? EMPTY_RECOVERY_STATE;
   }
 
+  private startRecoveryGeneration(host: string): number {
+    this.recoveryGenerationSequence += 1;
+    this.recoveryGenerations.set(host, this.recoveryGenerationSequence);
+    return this.recoveryGenerationSequence;
+  }
+
+  private isCurrentRecoveryGeneration(host: string, generation: number): boolean {
+    return this.recoveryGenerations.get(host) === generation;
+  }
+
   private scheduleRecoveryRefresh(host: string): void {
     if (this.closed || this.recoveryTimers.has(host) || !this.connections.has(host)) {
       return;
@@ -435,6 +468,7 @@ export class PohunekWorkspace implements Workspace, ActionCaller {
       clearTimeout(timer);
       this.recoveryTimers.delete(host);
     }
+    this.recoveryGenerations.delete(host);
     if (this.recoveryStates.delete(host)) {
       this.recovery.replace(Object.fromEntries(this.recoveryStates));
     }

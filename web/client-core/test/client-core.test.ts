@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createServer, type Server } from "node:net";
+import { createConnection, createServer, type Server } from "node:net";
 import { startRelay, type DaemonTarget, type RelayHandle } from "@pohunek/backend";
 import {
   PROTOCOL_VERSION,
@@ -16,6 +16,7 @@ import createBackendHostsSource, {
   createWorkspace,
   hostResourceKey,
   type HostDescriptor,
+  type SessionLossGroupsResult,
   type Workspace,
 } from "@pohunek/client-core";
 
@@ -471,6 +472,53 @@ describe("@pohunek/client-core", () => {
       await daemon.close();
     }
   });
+
+  test("a held loss-group read is answered before the next one, so the fresher state lands last", async () => {
+    const daemon = await startTcpFixture({ initialSessions: [session("s-lost", "runtime-1")] });
+    const proxy = await startControlProxy(requireTcpAddress(daemon));
+    const relay = await relayFor(new Map([["local", proxy.target]]));
+    const workspace = workspaceFor(relay, [host("local")]);
+    let releaseHeld = (): void => {};
+    const held = new Promise<SessionLossGroupsResult>((resolve) => {
+      releaseHeld = (): void => {
+        resolve({ groups: [lossGroup("lg-overtaken")], ungrouped: ["s-lost"] });
+      };
+    });
+    try {
+      proxy.answerLossGroups(() => ({ groups: [], ungrouped: [] }));
+      await waitFor(
+        () => workspace.recovery.snapshot()["local"]?.refreshing === false
+          && workspace.recovery.snapshot()["local"]?.support === "supported",
+      );
+
+      // One read is held back while the next refresh is already asked for.
+      proxy.answerLossGroups(() => held);
+      const overtaken = workspace.refreshRecovery("local");
+      await waitFor(() => proxy.readCount === 2);
+      proxy.answerLossGroups(() => ({ groups: [], ungrouped: [] }));
+      const fresher = workspace.refreshRecovery("local");
+      await new Promise<void>((resolve) => setTimeout(resolve, TEST_POLL_INTERVAL_MS * 5));
+      // The host's calls are serialized: the later read waits on the wire.
+      expect(proxy.readCount).toBe(2);
+
+      // The held answer arrives after a newer read started, so it is discarded
+      // instead of resurrecting the loss it saw; the fresher read lands last.
+      releaseHeld();
+      await overtaken;
+      expect(workspace.recovery.snapshot()["local"]?.groups).toEqual([]);
+      await fresher;
+      const state = workspace.recovery.snapshot()["local"];
+      expect(state?.groups).toEqual([]);
+      expect(state?.ungrouped).toEqual([]);
+      expect(state?.refreshing).toBe(false);
+      expect(state?.error).toBeUndefined();
+    } finally {
+      await workspace.close();
+      await relay.close();
+      await proxy.close();
+      await daemon.close();
+    }
+  });
 });
 
 interface StartTcpFixtureOptions {
@@ -501,6 +549,124 @@ function relayFor(targets: ReadonlyMap<string, DaemonTarget>): Promise<RelayHand
 function tcpTarget(daemon: FixtureDaemonHandle): DaemonTarget {
   const address = requireTcpAddress(daemon);
   return { kind: "tcp", host: address.host, port: address.port };
+}
+
+interface ControlProxy {
+  readonly target: DaemonTarget;
+  readonly readCount: number;
+  /** Answers every `session.loss_groups` read from here on; a pending answer holds the reply. */
+  answerLossGroups(answer: () => Promise<SessionLossGroupsResult> | SessionLossGroupsResult): void;
+  close(): Promise<void>;
+}
+
+/**
+ * A daemon in front of `upstream` that answers `session.loss_groups` itself and
+ * advertises the recovery capability, which the pinned daemon predates. Every
+ * other frame is forwarded untouched, so a test can hold one read back and see
+ * how a later one behaves while it is in flight.
+ */
+async function startControlProxy(
+  upstream: { readonly host: string; readonly port: number },
+): Promise<ControlProxy> {
+  let answer: () => Promise<SessionLossGroupsResult> | SessionLossGroupsResult = () => ({
+    groups: [],
+    ungrouped: [],
+  });
+  let readCount = 0;
+  const methods = new Map<string, string>();
+  const sockets = new Set<ReturnType<typeof createConnection>>();
+  const server: Server = createServer((socket): void => {
+    const target = createConnection({ host: upstream.host, port: upstream.port });
+    sockets.add(target);
+    let incoming = "";
+    let outgoing = "";
+    socket.on("data", (chunk: Buffer): void => {
+      incoming += chunk.toString("utf8");
+      for (let end = incoming.indexOf("\n"); end >= 0; end = incoming.indexOf("\n")) {
+        const line = incoming.slice(0, end);
+        incoming = incoming.slice(end + 1);
+        const frame = JSON.parse(line) as {
+          readonly id?: string;
+          readonly method?: string;
+        };
+        if (frame.method === "session.loss_groups") {
+          readCount += 1;
+          const answered = answer();
+          void Promise.resolve(answered).then((result) => {
+            socket.write(`${JSON.stringify({ v: PROTOCOL_VERSION, id: frame.id, ok: result })}\n`);
+          });
+          continue;
+        }
+        if (frame.method !== undefined && frame.id !== undefined) {
+          methods.set(frame.id, frame.method);
+        }
+        target.write(`${line}\n`);
+      }
+    });
+    target.on("data", (chunk: Buffer): void => {
+      outgoing += chunk.toString("utf8");
+      for (let end = outgoing.indexOf("\n"); end >= 0; end = outgoing.indexOf("\n")) {
+        const line = outgoing.slice(0, end);
+        outgoing = outgoing.slice(end + 1);
+        socket.write(`${advertiseRecovery(line, methods)}\n`);
+      }
+    });
+    socket.on("close", () => target.destroy());
+    socket.on("error", () => target.destroy());
+    target.on("close", () => socket.destroy());
+    target.on("error", () => socket.destroy());
+  });
+  await new Promise<void>((resolve) => server.listen(0, LOOPBACK_HOST, resolve));
+  const bound = server.address();
+  if (bound === null || typeof bound === "string") {
+    throw new Error("control proxy has no TCP address");
+  }
+  return {
+    target: { kind: "tcp", host: LOOPBACK_HOST, port: bound.port },
+    get readCount(): number {
+      return readCount;
+    },
+    answerLossGroups(next): void {
+      answer = next;
+    },
+    close(): Promise<void> {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      return new Promise<void>((resolve) => server.close((): void => resolve()));
+    },
+  };
+}
+
+/** Adds the recovery capability to a `host.inspect` answer of the pinned daemon. */
+function advertiseRecovery(line: string, methods: Map<string, string>): string {
+  const frame = JSON.parse(line) as {
+    readonly id?: string;
+    readonly ok?: unknown;
+    readonly v?: number;
+  };
+  if (frame.id === undefined || typeof frame.ok !== "object" || frame.ok === null) {
+    return line;
+  }
+  if (methods.get(frame.id) !== "host.inspect") {
+    return line;
+  }
+  methods.delete(frame.id);
+  return JSON.stringify({
+    ...frame,
+    ok: { ...(frame.ok as Record<string, unknown>), session_loss_groups_supported: true },
+  });
+}
+
+function lossGroup(id: string): SessionLossGroupsResult["groups"][number] {
+  return {
+    id,
+    first_detected_at: "2026-07-22T12:00:00Z",
+    last_detected_at: "2026-07-22T12:00:00Z",
+    causes: { oom_killer: 1 },
+    members: ["s-lost"],
+    recoverable: 1,
+  };
 }
 
 function requireTcpAddress(daemon: FixtureDaemonHandle): { readonly host: string; readonly port: number } {

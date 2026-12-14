@@ -38,6 +38,7 @@ export {
   buildRecoveryReport,
   isSessionRuntimeNotRecoverable,
   lossGroupsSupported,
+  MAX_LOSS_GROUP_SESSIONS,
   recoveryFailure,
   runRecovery,
   SESSION_RUNTIME_NOT_RECOVERABLE_CODE,

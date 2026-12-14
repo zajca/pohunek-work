@@ -10,9 +10,16 @@
  * once per member by {@link runRecovery}.
  */
 import type { HostCapabilities, SessionId, SessionInfo } from "@pohunek/protocol";
-import { ClientError } from "@pohunek/sdk/browser";
+import { ClientError, type ClientErrorKind } from "@pohunek/sdk/browser";
 
-/** Daemon error code of a resume whose session is no longer lost. */
+/** Most sessions one `session.loss_groups` call may name in `session_ids`. */
+export const MAX_LOSS_GROUP_SESSIONS = 256;
+
+/**
+ * Daemon error code of a resume whose session runtime cannot be resumed: the
+ * runtime is already live, or it has ended and cannot be relaunched. The daemon
+ * does not say which, so the client must not guess.
+ */
 export const SESSION_RUNTIME_NOT_RECOVERABLE_CODE = "session_runtime_not_recoverable";
 
 /** Daemon capability that announces `session.loss_groups`. */
@@ -105,12 +112,24 @@ export interface RecoveryFailure {
   readonly code: string;
 }
 
-/** How the resume of one member ended; the values other than `recovered` are refusals. */
+/** How the resume of one member ended; `recovered` is the only outcome that brought one back. */
 export type MemberOutcome =
   | { readonly outcome: "recovered"; readonly session: SessionInfo }
-  | { readonly outcome: "refused"; readonly failure: RecoveryFailure }
-  | { readonly outcome: "skipped"; readonly failure: RecoveryFailure }
-  | { readonly outcome: "outcome_unknown"; readonly failure: RecoveryFailure };
+  | {
+      /** The daemon refused the resume; the session did not come back. */
+      readonly outcome: "refused";
+      readonly failure: RecoveryFailure;
+    }
+  | {
+      /** The daemon answered that the runtime cannot be resumed, so nothing came back. */
+      readonly outcome: "skipped";
+      readonly failure: RecoveryFailure;
+    }
+  | {
+      /** The request left this client without an answer; the daemon may still resume it. */
+      readonly outcome: "outcome_unknown";
+      readonly failure: RecoveryFailure;
+    };
 
 /** The recovery of one session. */
 export type MemberRecovery = { readonly sessionId: SessionId } & MemberOutcome;
@@ -146,6 +165,20 @@ export async function runRecovery(
   return members;
 }
 
+/**
+ * Client error kinds that reach a caller without the daemon's answer, so the
+ * resume may still complete: an elapsed deadline, a connection that closed or
+ * broke before the reply, a frame this build cannot read, and a failed socket.
+ * A `remoteDaemonUnavailable` is the relayed form of the same condition.
+ */
+const UNANSWERED_RESUME_KINDS: ReadonlySet<ClientErrorKind> = new Set<ClientErrorKind>([
+  "sessionResumeOutcomeUnknown",
+  "requestTimeout",
+  "remoteDaemonUnavailable",
+  "framing",
+  "io",
+]);
+
 async function recoverOne(sessionId: SessionId, resume: ResumeCall): Promise<MemberRecovery> {
   try {
     const session = await resume(sessionId);
@@ -155,7 +188,7 @@ async function recoverOne(sessionId: SessionId, resume: ResumeCall): Promise<Mem
       throw error;
     }
     const failure = recoveryFailure(error);
-    if (error.kind === "sessionResumeOutcomeUnknown") {
+    if (UNANSWERED_RESUME_KINDS.has(error.kind)) {
       return { sessionId, outcome: "outcome_unknown", failure };
     }
     if (isSessionRuntimeNotRecoverable(error)) {
